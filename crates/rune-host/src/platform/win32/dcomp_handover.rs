@@ -295,7 +295,7 @@ fn create_device_fn() -> Result<CreateDeviceFn, &'static str> {
 }
 
 /// `DCompositionCreateDevice2(NULL, ...)`, from `dcomp.dll` loaded once on demand rather than imported.
-fn create_device() -> Result<IDCompositionDevice, String> {
+#[doc(hidden)] pub fn create_device() -> Result<IDCompositionDevice, String> {
     let create = create_device_fn()?;
     // SAFETY: `create` is the cached `DCompositionCreateDevice2` export; the pointer it writes is
     // an owned reference to the interface asked for.

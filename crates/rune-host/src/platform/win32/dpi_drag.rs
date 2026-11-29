@@ -14,6 +14,11 @@
 //! drag resize (`RUNE_RESIZE_SYNC=1`) suppresses `WM_ERASEBKGND`, returns `WVR_VALIDRECTS` from
 //! `WM_NCCALCSIZE`, and presents its copy-model swap chain inside `WM_PAINT`
 //! (`BeginPaint`/`EndPaint`).
+//!
+//! A window whose drag frames go to an overlay (`ResizeSync::Overlay`) is also told here when
+//! the pointer rests or presses on one of its sizing borders and when it leaves them, so the
+//! overlay can get ready ahead of a drag, and paints once at the first `WM_SIZING` of a drag,
+//! before its size has changed: that paint is where the overlay takes over.
 
 #![allow(unsafe_code)]
 
@@ -23,10 +28,14 @@ use std::time::Duration;
 
 use rune_win32::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use rune_win32::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT, UpdateWindow};
+use rune_win32::Win32::UI::Input::KeyboardAndMouse::{
+    TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent,
+};
 use rune_win32::Win32::UI::WindowsAndMessaging::{
-    IsWindow, KillTimer, SC_MOVE, SC_SIZE, SWP_NOACTIVATE, SWP_NOZORDER,
+    HTBOTTOMRIGHT, HTLEFT, IsWindow, KillTimer, SC_MOVE, SC_SIZE, SWP_NOACTIVATE, SWP_NOZORDER,
     SetTimer, SetWindowPos, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
-    WM_NCCALCSIZE, WM_PAINT, WM_SYSCOMMAND, WM_TIMER, WVR_VALIDRECTS,
+    WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCLBUTTONDOWN, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT,
+    WM_SIZING, WM_SYSCOMMAND, WM_TIMER, WVR_VALIDRECTS,
 };
 use winit::platform::windows::{Win32Next, Win32ResizeModalHook, WindowExtWindows};
 
@@ -46,6 +55,15 @@ const MODAL_TICK_TIMER: usize = 0x5255_4e54;
 #[doc(hidden)] pub const MODAL_TICK_INTERVAL_MS: u32 = 8;
 /// Maximum single `SetTimer` interval in milliseconds (Windows `USER_TIMER_MAXIMUM`).
 #[doc(hidden)] pub const MODAL_TICK_MAX_MS: u32 = 0x7FFF_FFFF;
+/// The timer `redraw_soon` sets on a window.
+const REDRAW_TIMER: usize = 0x5255_4e55;
+/// How long `redraw_soon` waits: the shortest a window timer goes (`USER_TIMER_MINIMUM`).
+const REDRAW_SOON_MS: u32 = 10;
+/// The timer that runs while the pointer is on a sizing border of a window with an overlay.
+const DWELL_TIMER: usize = 0x5255_4e56;
+/// How long the pointer rests on a sizing border before the overlay gets ready for a drag: a
+/// pointer that only crosses the border on its way in or out doesn't start anything.
+const DWELL_MS: u32 = 80;
 /// Tolerance when checking whether an already-armed scheduled timer will fire on time without
 /// re-arming `SetTimer`.
 const SCHEDULED_LATE_TOLERANCE: Duration = Duration::from_millis(2);
@@ -288,6 +306,11 @@ struct SyncEntry {
     hwnd: usize,
     #[doc(hidden)] pub wake: Rc<dyn Fn()>,
     flags: crate::window::Win32ResizeSyncFlags,
+    /// The window's drag frames go to an overlay, which wants the pointer and `WM_SIZING`
+    /// signals.
+    overlay: bool,
+    /// When the window last became active.
+    activated: Option<Instant>,
 }
 
 struct ScopedPaint {
@@ -408,8 +431,14 @@ fn apply_modal_effects(hwnd: HWND, effects: Effects<ModalTickEffect>) {
 
 /// Registers `wake` to fire when `WM_ENTERSIZEMOVE` (inside `WM_SYSCOMMAND(SC_SIZE)`) or
 /// `WM_EXITSIZEMOVE` arrives on `window` (only called when `ResizeSync` is enabled for an
-/// opaque app window).
-#[doc(hidden)] pub fn register_resize_sync(window: &winit::window::Window, wake: impl Fn() + 'static) {
+/// opaque app window). With `overlay` it also fires when the pointer rests or presses on a
+/// sizing border and when it leaves them, and the window paints at the first `WM_SIZING` of a
+/// size loop.
+#[doc(hidden)] pub fn register_resize_sync(
+    window: &winit::window::Window,
+    overlay: bool,
+    wake: impl Fn() + 'static,
+) {
     let Some(hwnd) = super::hwnd(window) else { return };
     let key = hwnd.addr();
     let wake: Rc<dyn Fn()> = Rc::new(wake);
@@ -417,11 +446,14 @@ fn apply_modal_effects(hwnd: HWND, effects: Effects<ModalTickEffect>) {
         let mut list = list.borrow_mut();
         if let Some(entry) = list.iter_mut().find(|e| e.hwnd == key) {
             entry.wake = wake;
+            entry.overlay = overlay;
         } else {
             list.push(SyncEntry {
                 hwnd: key,
                 wake,
                 flags: crate::window::Win32ResizeSyncFlags::default(),
+                overlay,
+                activated: None,
             });
         }
     });
@@ -448,6 +480,52 @@ fn apply_modal_effects(hwnd: HWND, effects: Effects<ModalTickEffect>) {
         };
         entry.flags.take()
     })
+}
+
+/// When `hwnd` (a window registered for resize sync) last became active.
+#[doc(hidden)] pub fn resize_sync_activated(hwnd: HWND) -> Option<Instant> {
+    let key = hwnd.addr();
+    SYNC.with(|list| list.borrow().iter().find(|e| e.hwnd == key).and_then(|e| e.activated))
+}
+
+/// Asks `hwnd` to paint a little later rather than now: a timer's turn comes after waiting input
+/// has had its own, where a paint asked for outright comes before it in a move or size loop.
+#[doc(hidden)] pub fn redraw_soon(hwnd: HWND) {
+    // SAFETY: sets a timer on a live window of this thread; the hook takes it off at its first tick.
+    unsafe { SetTimer(hwnd, REDRAW_TIMER, REDRAW_SOON_MS, None) };
+}
+
+/// Steps the flags of `hwnd` when its drag frames go to an overlay. False for any other window.
+fn overlay_flags(hwnd: HWND, step: impl FnOnce(&mut crate::window::Win32ResizeSyncFlags) -> bool) -> bool {
+    let key = hwnd.addr();
+    SYNC.with(|list| {
+        list.borrow_mut().iter_mut().find(|e| e.hwnd == key && e.overlay).is_some_and(|e| step(&mut e.flags))
+    })
+}
+
+/// Flags a window with an overlay as about to be dragged (`armed`) or not after all, and wakes
+/// its host when that is news: the overlay gets ready, or lets go.
+fn arm_border(hwnd: HWND, armed: bool) {
+    if !overlay_flags(hwnd, |flags| flags.on_border_armed(armed)) {
+        return;
+    }
+    let key = hwnd.addr();
+    let wake = SYNC.with(|list| list.borrow().iter().find(|e| e.hwnd == key).map(|e| e.wake.clone()));
+    if let Some(wake) = wake {
+        call_wake(&*wake);
+    }
+}
+
+/// Runs a resize-sync wake callback; a panic stays out of the window procedure.
+fn call_wake(wake: &dyn Fn()) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(wake)).is_err() {
+        eprintln!("rune: resize-sync wake callback panicked");
+    }
+}
+
+/// Whether a hit-test code is one of the sizing borders or corners.
+const fn on_sizing_border(hit: WPARAM) -> bool {
+    hit >= HTLEFT as usize && hit <= HTBOTTOMRIGHT as usize
 }
 
 /// Whether `hwnd` is actively in synchronized drag resize and wants `WVR_VALIDRECTS` + erase
@@ -568,6 +646,72 @@ impl Win32ResizeModalHook for ResizeModalHook {
                 {
                     eprintln!("rune: resize-sync wake callback panicked");
                 }
+            }
+            // The first size step of a drag, before the window has changed: an overlay takes the
+            // window's picture over in the paint this asks for, while it is still what's on screen.
+            WM_SIZING => {
+                if overlay_flags(hwnd, |flags| flags.on_sizing()) {
+                    // SAFETY: `hwnd` is live on this thread; `UpdateWindow` sends `WM_PAINT` on this
+                    // stack, where no borrow of the lists above is held.
+                    unsafe {
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                        UpdateWindow(hwnd);
+                    }
+                }
+            }
+            WM_NCMOUSEMOVE => {
+                let on = on_sizing_border(wparam);
+                if overlay_flags(hwnd, |flags| flags.on_border_hover(on)) {
+                    // SAFETY: a timer and a leave notification on a live window of this thread; the
+                    // timer goes at its first tick or when the pointer leaves the border.
+                    unsafe {
+                        if on {
+                            let mut track = TRACKMOUSEEVENT {
+                                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                                dwFlags: TME_LEAVE | TME_NONCLIENT,
+                                hwndTrack: hwnd,
+                                dwHoverTime: 0,
+                            };
+                            TrackMouseEvent(&mut track);
+                            SetTimer(hwnd, DWELL_TIMER, DWELL_MS, None);
+                        } else {
+                            KillTimer(hwnd, DWELL_TIMER);
+                        }
+                    }
+                    if !on {
+                        arm_border(hwnd, false);
+                    }
+                }
+            }
+            // A press on a sizing border: the drag is about to begin, dwell or no dwell.
+            WM_NCLBUTTONDOWN if on_sizing_border(wparam) => arm_border(hwnd, true),
+            WM_NCMOUSELEAVE => {
+                if overlay_flags(hwnd, |flags| flags.on_border_hover(false)) {
+                    // SAFETY: takes this module's own timer off the window.
+                    unsafe { KillTimer(hwnd, DWELL_TIMER) };
+                }
+                arm_border(hwnd, false);
+            }
+            WM_NCACTIVATE if wparam != 0 => {
+                SYNC.with(|list| {
+                    if let Some(entry) = list.borrow_mut().iter_mut().find(|e| e.hwnd == key) {
+                        entry.activated = Some(crate::time::now());
+                    }
+                });
+            }
+            WM_TIMER if wparam == DWELL_TIMER => {
+                // SAFETY: takes this module's own timer off the window.
+                unsafe { KillTimer(hwnd, DWELL_TIMER) };
+                if overlay_flags(hwnd, |flags| flags.hovering) {
+                    arm_border(hwnd, true);
+                }
+                return 0;
+            }
+            WM_TIMER if wparam == REDRAW_TIMER => {
+                // SAFETY: takes this module's own timer off the window.
+                unsafe { KillTimer(hwnd, REDRAW_TIMER) };
+                super::paint_wake::request_internal_paint(hwnd);
+                return 0;
             }
             WM_TIMER if wparam == MODAL_TICK_TIMER => {
                 let effects = step_hwnd_modal(hwnd, ModalTickEvent::TimerTick { now: crate::time::now() });

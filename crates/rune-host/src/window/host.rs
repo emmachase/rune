@@ -410,6 +410,12 @@ impl Host {
         self.resize_sync.effective().is_enabled()
     }
 
+    /// Whether this window's drag frames go to an overlay window (`ResizeSync::Overlay`).
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)] pub fn resize_sync_overlay(&self) -> bool {
+        self.resize_sync.effective().is_overlay()
+    }
+
     /// Publishes what `AppHandle::is_visible` and `is_minimized` report.
     #[doc(hidden)] pub fn publish(&self) {
         let visible = self.life.shown() && self.win.is_some();

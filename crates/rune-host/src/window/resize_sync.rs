@@ -44,6 +44,19 @@
 ///   (~5% on fast 239 Hz drags) can still appear one step out of place. Rune uses public
 ///   Microsoft-documented APIs only; undocumented Windows resize-sync interfaces are not used.
 ///
+/// # Frames in an overlay
+///
+/// [`ResizeSync::Overlay`] takes another way to the same end. The drag's frames don't go to the
+/// window: a second, transparent window as large as the desktop shows the whole picture of the
+/// app window at each size (its content, and the border, rounded corners, shadow and standard
+/// title bar DWM draws for it), while the app window itself is cloaked. Each present is then one
+/// complete picture, so the frame and the content can't be a step apart, whichever edge is
+/// dragged. It asks for what [`ResizeSync::On`] asks for, and Windows 11 as well; while a drag
+/// lasts it holds two desktop-sized buffers, and a capture of the window runs from when the
+/// pointer reaches a sizing border until the drag ends. The small overlay window and its D3D11
+/// device are kept for the next drag, until the window hides or closes. A drag it can't take over
+/// (no picture of the window in time, say) resizes the ordinary way.
+///
 /// # Environment override and kill switch
 ///
 /// `RUNE_RESIZE_SYNC` overrides the configured builder value for every window without a rebuild:
@@ -52,6 +65,7 @@
 /// - `"0"`, `"false"`, `"no"`, or `"off"` selects [`ResizeSync::Off`] and acts as an unconditional
 ///   kill switch over [`ResizeSync::On`].
 /// - `"auto"` selects [`ResizeSync::Auto`].
+/// - `"overlay"` selects [`ResizeSync::Overlay`].
 /// - Unset, empty, or unrecognized values leave the builder value in effect.
 ///
 /// # Where it does nothing
@@ -83,6 +97,9 @@ pub enum ResizeSync {
     On,
     /// Always stay on normal DirectComposition flip-model presentation during live drags.
     Off,
+    /// Show a resize drag's frames in an overlay window, with the app window cloaked until the
+    /// drag ends, on eligible Windows 11 hardware windows.
+    Overlay,
 }
 
 impl ResizeSync {
@@ -107,6 +124,8 @@ impl ResizeSync {
             Some(Self::Off)
         } else if trimmed.eq_ignore_ascii_case("auto") {
             Some(Self::Auto)
+        } else if trimmed.eq_ignore_ascii_case("overlay") {
+            Some(Self::Overlay)
         } else {
             None
         }
@@ -127,16 +146,21 @@ impl ResizeSync {
 
     /// Whether the Windows drag-only synchronized resize path is enabled for this effective mode.
     ///
-    /// Today [`Self::Auto`] resolves to `false`; [`Self::On`] resolves to `true`; [`Self::Off`]
-    /// resolves to `false`.
+    /// Today [`Self::Auto`] resolves to `false`; [`Self::On`] and [`Self::Overlay`] resolve to
+    /// `true`; [`Self::Off`] resolves to `false`.
     #[cfg_attr(not(any(target_os = "windows", test, feature = "test-hooks")), allow(dead_code))]
     #[doc(hidden)] pub const fn is_enabled(self) -> bool {
-        matches!(self, Self::On)
+        matches!(self, Self::On | Self::Overlay)
+    }
+
+    /// Whether this effective mode shows drag frames in an overlay window.
+    #[cfg_attr(not(any(target_os = "windows", test, feature = "test-hooks")), allow(dead_code))]
+    #[doc(hidden)] pub const fn is_overlay(self) -> bool {
+        matches!(self, Self::Overlay)
     }
 
     /// Whether macOS synchronous non-live-resize redraws (such as zoom / un-zoom frame
-    /// animations) are enabled for this effective mode: on for [`Self::Auto`] and [`Self::On`],
-    /// and opted out only for [`Self::Off`].
+    /// animations) are enabled for this effective mode: on for every mode but [`Self::Off`].
     #[cfg_attr(not(any(target_os = "macos", test, feature = "test-hooks")), allow(dead_code))]
     #[doc(hidden)] pub const fn allows_macos_sync_redraw(self) -> bool {
         !matches!(self, Self::Off)
@@ -155,11 +179,12 @@ impl<S: 'static> crate::App<S> {
     /// occasional late step on very fast high-refresh drags, a transient D3D11 device released
     /// when the drag ends, and extra cross-adapter copy work on hybrid GPU laptops per
     /// Microsoft Learn *For best performance, use DXGI flip model*). [`ResizeSync::Off`] stays
-    /// on normal DirectComposition flip-model presentation.
+    /// on normal DirectComposition flip-model presentation. [`ResizeSync::Overlay`] shows the
+    /// drag's frames, window frame and all, in an overlay window while the app window is cloaked.
     ///
     /// `RUNE_RESIZE_SYNC` overrides this setting without a rebuild (`1`/`true`/`yes`/`on` =>
-    /// `On`, `0`/`false`/`no`/`off` => `Off` kill switch, `auto` => `Auto`). Ignored on macOS,
-    /// Linux, web, iOS, headless runs, overlays, transparent windows, `DxgiFromHwnd`, WARP,
+    /// `On`, `0`/`false`/`no`/`off` => `Off` kill switch, `auto` => `Auto`, `overlay` =>
+    /// `Overlay`). Ignored on macOS, Linux, web, iOS, headless runs, overlays, transparent windows, `DxgiFromHwnd`, WARP,
     /// HDR formats, and CPU/handover/rebinding windows.
     ///
     /// ```no_run
@@ -280,6 +305,12 @@ fn fence_wait_err(code: u32) -> String {
     pub size_drag: bool,
     pub exited: bool,
     pub destroyed: bool,
+    /// The first `WM_SIZING` of a size loop arrived: the window is about to change size.
+    pub sizing: bool,
+    /// The pointer has rested on a sizing border, or pressed on one.
+    pub hover: bool,
+    /// The pointer left the sizing borders.
+    pub left: bool,
 }
 
 /// Pure per-HWND flag tracker for the Win32 `dpi_drag` subclass handoff of
@@ -293,6 +324,15 @@ fn fence_wait_err(code: u32) -> String {
     #[doc(hidden)] pub size_drag: bool,
     #[doc(hidden)] pub exited: bool,
     #[doc(hidden)] pub destroyed: bool,
+    /// `WM_SIZING` has arrived in the current size loop.
+    #[doc(hidden)] pub sized: bool,
+    #[doc(hidden)] pub sizing: bool,
+    /// The pointer is on a sizing border.
+    #[doc(hidden)] pub hovering: bool,
+    /// It has been there a while, or pressed there: the overlay was told to get ready.
+    #[doc(hidden)] pub armed: bool,
+    #[doc(hidden)] pub hover: bool,
+    #[doc(hidden)] pub left: bool,
 }
 
 #[cfg_attr(not(any(target_os = "windows", test, feature = "test-hooks")), allow(dead_code))]
@@ -315,6 +355,8 @@ impl ResizeSyncFlags {
         self.entered = true;
         self.size_drag = is_size;
         self.exited = false;
+        self.sized = false;
+        self.sizing = false;
         is_size
     }
 
@@ -324,6 +366,35 @@ impl ResizeSyncFlags {
         self.active = false;
         self.size_drag = false;
         self.exited = true;
+        // An overlay lets go of what it had ready as a drag ends: the pointer's next move or
+        // press on a border gets it ready again.
+        self.hovering = false;
+        self.armed = false;
+    }
+
+    /// Records `WM_SIZING`. Returns `true` at the first of a size loop.
+    #[doc(hidden)] pub fn on_sizing(&mut self) -> bool {
+        let first = !self.sized;
+        self.sized = true;
+        self.sizing |= first;
+        first
+    }
+
+    /// Records whether the pointer is on a sizing border. Returns `true` when that is news.
+    #[doc(hidden)] pub fn on_border_hover(&mut self, on: bool) -> bool {
+        std::mem::replace(&mut self.hovering, on) != on
+    }
+
+    /// Records that a drag may follow (the pointer rested or pressed on a sizing border) or
+    /// won't after all. Returns `true` when that is news.
+    #[doc(hidden)] pub fn on_border_armed(&mut self, armed: bool) -> bool {
+        let news = std::mem::replace(&mut self.armed, armed) != armed;
+        if news && armed {
+            self.hover = true;
+        } else if news {
+            self.left = true;
+        }
+        news
     }
 
     /// Drains all pending edge flags for this HWND.
@@ -333,6 +404,9 @@ impl ResizeSyncFlags {
             size_drag: std::mem::take(&mut self.size_drag),
             exited: std::mem::take(&mut self.exited),
             destroyed: std::mem::take(&mut self.destroyed),
+            sizing: std::mem::take(&mut self.sizing),
+            hover: std::mem::take(&mut self.hover),
+            left: std::mem::take(&mut self.left),
         }
     }
 }

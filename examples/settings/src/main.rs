@@ -299,6 +299,8 @@ fn parse_resize_sync_arg(args: &[String]) -> ResizeSync {
             Some(ResizeSync::Off)
         } else if s.eq_ignore_ascii_case("auto") {
             Some(ResizeSync::Auto)
+        } else if s.eq_ignore_ascii_case("overlay") {
+            Some(ResizeSync::Overlay)
         } else {
             None
         }
@@ -399,6 +401,7 @@ fn parse_resize_sync_cli_flag_handles_all_variants() {
     assert_eq!(parse_resize_sync_arg(&["--resize-sync=on".into()]), ResizeSync::On);
     assert_eq!(parse_resize_sync_arg(&["--resize-sync=off".into()]), ResizeSync::Off);
     assert_eq!(parse_resize_sync_arg(&["--resize-sync=auto".into()]), ResizeSync::Auto);
+    assert_eq!(parse_resize_sync_arg(&["--resize-sync=overlay".into()]), ResizeSync::Overlay);
     assert_eq!(parse_resize_sync_arg(&["--resize-sync".into(), "off".into()]), ResizeSync::Off);
     assert_eq!(parse_resize_sync_arg(&["--resize-sync".into(), "--backdrop".into()]), ResizeSync::On);
     assert_eq!(parse_resize_sync_arg(&["--resize-sync=unknown".into()]), ResizeSync::Auto);

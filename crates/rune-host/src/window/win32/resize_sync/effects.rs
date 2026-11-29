@@ -2,6 +2,7 @@
 
 use super::frame::DragFramePhase;
 use super::gpu::DragSeam;
+use super::overlay::OverlaySeam;
 use super::present::Win32DragSeam;
 use super::{Effect, Event, commit_or_rollback_config, step};
 use crate::window::host::Host;
@@ -55,9 +56,19 @@ impl Host {
                 // `AnyHost::wake_deadline` polls `Win::native.resize_sync.deadline()` directly.
             }
             Effect::AttachDcomp => {
+                let to_overlay = self.resize_sync_overlay();
                 if let Some(w) = self.win.as_mut()
                     && let Some(hwnd) = crate::platform::win32::hwnd(&w.window)
                 {
+                    if to_overlay {
+                        let mut overlay = w.native.resize_sync.take_overlay();
+                        let ended = OverlaySeam { hwnd, overlay: &mut overlay }.attach_dcomp();
+                        w.native.resize_sync.put_overlay(overlay);
+                        if let Err(err) = ended {
+                            w.native.resize_sync.log_error_once(&err);
+                        }
+                        return;
+                    }
                     let mut swap_chain = w.native.resize_sync.take_swap_chain();
                     let mut seam = Win32DragSeam {
                         hwnd,
@@ -73,8 +84,16 @@ impl Host {
                 }
             }
             Effect::ReleaseDragResources => {
+                let to_overlay = self.resize_sync_overlay();
                 if let Some(w) = self.win.as_mut() {
                     if let Some(hwnd) = crate::platform::win32::hwnd(&w.window) {
+                        if to_overlay {
+                            let mut overlay = w.native.resize_sync.take_overlay();
+                            let mut seam = OverlaySeam { hwnd, overlay: &mut overlay };
+                            seam.set_valid_rects_active(false);
+                            seam.release_swap_chain();
+                            w.native.resize_sync.put_overlay(overlay);
+                        }
                         let mut swap_chain = w.native.resize_sync.take_swap_chain();
                         let mut seam = Win32DragSeam {
                             hwnd,
@@ -133,6 +152,10 @@ impl Host {
     }
 
     fn try_detach_dcomp(&mut self) -> Result<(), String> {
+        // A window shown in an overlay is cloaked for the drag: its tree stays where it is.
+        if self.resize_sync_overlay() {
+            return Ok(());
+        }
         let Some(w) = self.win.as_mut() else {
             return Err("window missing during detach_dcomp".into());
         };

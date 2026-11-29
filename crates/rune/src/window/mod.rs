@@ -2613,6 +2613,9 @@ pub mod win32 {
         #[path = "win32/resize_sync/entry_tests.rs"]
         mod entry_tests;
         #[cfg(test)]
+        #[path = "win32/resize_sync/overlay_tests.rs"]
+        mod overlay_tests;
+        #[cfg(test)]
         #[path = "win32/resize_sync/preprime_tests.rs"]
         mod preprime_tests;
         #[cfg(test)]

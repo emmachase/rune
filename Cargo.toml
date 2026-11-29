@@ -297,6 +297,10 @@ rune-webp = { path = "crates/rune-webp" }
 rune-wgsl = { path = "crates/rune-wgsl" }
 rune-win-com = { path = "crates/rune-win-com" }
 rune-win32 = { path = "crates/rune-win32" }
+# The resize overlay alone (`ResizeSync::Overlay`): Direct2D, DirectWrite and Windows.Graphics.Capture,
+# which rune-win-com doesn't bind, and the few Win32 calls rune-win32 doesn't.
+windows = "0.62"
+windows-sys = "0.61"
 rune-window = { path = "crates/rune-window", default-features = false }
 rune-x11 = { path = "crates/rune-x11" }
 rune-xkb = { path = "crates/rune-xkb" }

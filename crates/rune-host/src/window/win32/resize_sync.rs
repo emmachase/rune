@@ -13,17 +13,24 @@
 //! during the drag. On `WM_EXITSIZEMOVE`, one normal D3D12 flip-model frame is presented and
 //! completed before re-attaching DirectComposition and releasing all drag GPU resources (shared
 //! textures, D3D11 copy-model swap chain, shared fences, and the D3D11 device).
+//!
+//! `RUNE_RESIZE_SYNC=overlay` (`ResizeSync::Overlay`) sends the same drag frames to an overlay
+//! window instead, with the app window cloaked for the drag (`overlay`): it begins at the first
+//! `WM_SIZING`, before the window's size has changed, and has no copy-model swap chain. The
+//! overlay window and the D3D11 device stay for the next drag, until the window hides.
 
 #[doc(hidden)] pub mod effects;
 mod events;
 #[doc(hidden)] pub mod frame;
 #[doc(hidden)] pub mod gpu;
 #[doc(hidden)] pub mod machine;
+#[doc(hidden)] pub mod overlay;
 #[doc(hidden)] pub mod present;
 
 
 use gpu::{DragDevice, DragSlot, DragTargetRing, SharedDragTarget};
 #[doc(hidden)] pub use machine::{DETACH_DWM_FRAMES, Effect, Eligibility, Event, State, step, valid_rects};
+use overlay::Overlay;
 use present::DxgiDragSwapChain;
 
 use crate::machine::Seq;
@@ -37,6 +44,8 @@ use crate::time::Instant;
 /// idle windows retain zero D3D11 memory.
 #[doc(hidden)] pub struct ActiveDragGpu {
     swap_chain: Option<DxgiDragSwapChain>,
+    /// The window drag frames go to with `ResizeSync::Overlay`, in place of `swap_chain`.
+    overlay: Option<Overlay>,
     #[doc(hidden)] pub ring: DragTargetRing,
     #[doc(hidden)] pub device: DragDevice,
 }
@@ -48,6 +57,10 @@ use crate::time::Instant;
     #[doc(hidden)] pub seq: Seq,
     #[doc(hidden)] pub gpu: Option<ActiveDragGpu>,
     #[doc(hidden)] pub dcomp_detached: bool,
+    /// `WM_SIZING` arrived: the overlay takes over at the paint that follows.
+    sizing: bool,
+    /// When the last size step of a drag shown in the overlay began, and where the pointer was.
+    stepped: Option<(Instant, (i32, i32))>,
     /// Hidden D3D12 swap-chain size at the start of the active drag, restored on mid-drag
     /// fallback so `Win::resize_surface` never skips `ResizeBuffers`.
     #[doc(hidden)] pub surface_size_before_drag: Option<(u32, u32)>,
@@ -103,6 +116,19 @@ impl DragResizeSync {
         }
     }
 
+    /// Temporarily removes the overlay so `OverlaySeam` can borrow it alongside
+    /// `&mut DragResizeSync`.
+    fn take_overlay(&mut self) -> Option<Overlay> {
+        self.gpu.as_mut().and_then(|g| g.overlay.take())
+    }
+
+    /// Returns the overlay to the GPU bundle (or drops it if the bundle was already released).
+    fn put_overlay(&mut self, overlay: Option<Overlay>) {
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.overlay = overlay;
+        }
+    }
+
     /// Ensures a live D3D11 device matching `device` and acquires the next capacited shared
     /// texture slot covering `(size, format)`.
     #[doc(hidden)] pub fn ensure_gpu_target(
@@ -112,6 +138,13 @@ impl DragResizeSync {
         format: rune_gpu::TextureFormat,
         exact: bool,
     ) -> Result<(&mut DragDevice, usize, &DragSlot), String> {
+        let gpu = self.ensure_gpu(device)?;
+        let (idx, slot) = gpu.ring.acquire_slot(device, &gpu.device, size, format, exact)?;
+        Ok((&mut gpu.device, idx, slot))
+    }
+
+    /// Ensures a live D3D11 device matching `device`.
+    fn ensure_gpu(&mut self, device: &rune_gpu::Device) -> Result<&mut ActiveDragGpu, String> {
         if self.gpu.as_ref().is_none_or(|g| !g.device.matches(device)) {
             // Drop any prior swap chain, ring, and D3D11 device before creating a replacement.
             self.gpu = None;
@@ -120,13 +153,12 @@ impl DragResizeSync {
             { self.device_creations += 1; }
             self.gpu = Some(ActiveDragGpu {
                 swap_chain: None,
+                overlay: None,
                 ring: DragTargetRing::default(),
                 device: drag_device,
             });
         }
-        let gpu = self.gpu.as_mut().ok_or("drag device missing")?;
-        let (idx, slot) = gpu.ring.acquire_slot(device, &gpu.device, size, format, exact)?;
-        Ok((&mut gpu.device, idx, slot))
+        self.gpu.as_mut().ok_or_else(|| "drag device missing".into())
     }
 
     /// Borrows the live D3D11 device and slot `idx` simultaneously for encode/present.
@@ -145,8 +177,13 @@ impl DragResizeSync {
 
     /// Frees all per-drag GPU resources (the copy-model swap chain, shared render-target ring,
     /// shared fences, and lazily created D3D11 device) so idle windows retain zero drag memory.
+    /// An overlay stays with its device, with its own large buffers let go: the pointer is
+    /// still at the border, and making them anew for the next drag takes a while.
     #[doc(hidden)] pub fn release_drag_resources(&mut self) {
-        self.gpu = None;
+        match self.gpu.as_mut().filter(|g| g.overlay.is_some()) {
+            Some(gpu) => gpu.ring = DragTargetRing::default(),
+            None => self.gpu = None,
+        }
         self.surface_size_before_drag = None;
     }
 

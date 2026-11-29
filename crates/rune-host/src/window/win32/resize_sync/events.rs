@@ -4,6 +4,7 @@ use winit::dpi::PhysicalSize;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::Window;
 
+use super::overlay::{self, Overlay};
 use super::{DETACH_DWM_FRAMES, Effect, Eligibility, Event, State, gpu, step};
 use crate::render::Gpu;
 use crate::time::Instant;
@@ -15,6 +16,10 @@ use crate::window::resize_sync::{
 use crate::window::surface::{Redraw, drawable_size, max_surface_dim};
 use crate::window::win32::handover::SurfaceMode;
 
+/// How long after a size step of a drag shown in the overlay a redraw gives way to the pointer
+/// (`Host::try_draw_drag_resize`).
+const REDRAW_GIVES_WAY: std::time::Duration = std::time::Duration::from_millis(40);
+
 impl Host {
     /// Registers the `dpi_drag` size-move wake hook on `window` when `RUNE_RESIZE_SYNC` is on
     /// and the window is opaque.
@@ -23,7 +28,7 @@ impl Host {
             return;
         }
         let handle = self.native_handle.clone();
-        crate::platform::win32::register_resize_sync(window, move || {
+        crate::platform::win32::register_resize_sync(window, self.resize_sync_overlay(), move || {
             handle.send(WakeEvent::ResizeSync);
         });
     }
@@ -78,6 +83,9 @@ impl Host {
             self.drive_resize_sync(Event::Destroy);
             return false;
         }
+        // An overlay takes over at the first `WM_SIZING` (`try_begin_overlay_drag`), with nothing
+        // to prime before it.
+        let allow_preprime = allow_preprime && !self.resize_sync_overlay();
         let mut preprimed = false;
         if signal.entered {
             let eligibility = self.resize_sync_eligibility();
@@ -106,10 +114,49 @@ impl Host {
                 self.drive_resize_sync(Event::EnterSizeMove { eligibility });
             }
         }
+        if let Some(w) = self.win.as_mut() {
+            w.native.resize_sync.sizing = (w.native.resize_sync.sizing && !signal.entered) || signal.sizing;
+        }
         if signal.exited {
             self.drive_resize_sync(Event::ExitSizeMove { now: crate::time::now() });
         }
+        if signal.hover {
+            self.arm_overlay();
+        }
+        if signal.left || signal.exited {
+            self.disarm_overlay();
+        }
         preprimed
+    }
+
+    /// The pointer is on a sizing border of a window whose drag frames go to an overlay: gets
+    /// the overlay ready for the drag that may follow.
+    fn arm_overlay(&mut self) {
+        if !self.resize_sync_overlay() || !self.resize_sync_eligibility().allowed() {
+            return;
+        }
+        let (Some(w), Some((gpu, _))) = (self.win.as_mut(), self.gpu.as_ref()) else { return };
+        let Some(hwnd) = crate::platform::win32::hwnd(&w.window) else { return };
+        let format = crate::window::blend_target(w.config.format, self.app.rt().srgb_blend());
+        let sync = &mut w.native.resize_sync;
+        let armed = sync
+            .ensure_gpu(&gpu.device)
+            .and_then(|g| Overlay::ensure(&mut g.overlay, &g.device, hwnd, format)?.arm());
+        if let Err(err) = armed {
+            sync.log_error_once(&err);
+        }
+    }
+
+    /// The pointer left the sizing borders, or a move or size loop ended: with no drag under
+    /// way, the overlay lets go of what it got ready.
+    fn disarm_overlay(&mut self) {
+        let Some(w) = self.win.as_mut() else { return };
+        if w.native.resize_sync.state == State::Idle
+            && !crate::platform::win32::in_size_move(&w.window)
+            && let Some(overlay) = w.native.resize_sync.gpu.as_mut().and_then(|g| g.overlay.as_mut())
+        {
+            overlay.disarm();
+        }
     }
 
     /// Handles `WakeEvent::ResizeSync` posted when `WM_ENTERSIZEMOVE` (for `SC_SIZE`) or
@@ -157,7 +204,12 @@ impl Host {
         if !in_loop && !self.win.as_ref().is_some_and(|w| w.native.resize_sync.is_dragging()) {
             return false;
         }
-        let eligibility = self.resize_sync_eligibility();
+        let mut eligibility = self.resize_sync_eligibility();
+        // An overlay takes over at `WM_SIZING` (`try_draw_drag_resize`). A size change with none
+        // before it (a title-bar drag across displays, a snap) isn't a drag for it to carry.
+        if self.resize_sync_overlay() && self.win.as_ref().is_some_and(|w| !w.native.resize_sync.is_dragging()) {
+            eligibility.opt_in = false;
+        }
         let max_dim = max_surface_dim(self.gpu.as_ref().map(|(gpu, _)| &**gpu));
         let prev = self.win.as_ref().map(|w| (w.config.width, w.config.height));
         let target_size = if size.width == 0 || size.height == 0 {
@@ -169,6 +221,7 @@ impl Host {
             self.drive_resize_sync(Event::EnterSizeMove { eligibility });
         }
         let Some(w) = self.win.as_mut() else { return false };
+        w.native.resize_sync.stepped = Some((crate::time::now(), overlay::pointer()));
         let effects = step(
             &mut w.native.resize_sync.seq,
             &mut w.native.resize_sync.state,
@@ -199,7 +252,7 @@ impl Host {
         if !self.resize_sync_enabled() {
             return false;
         }
-        if self.sync_resize_signals_with(true) {
+        if self.sync_resize_signals_with(true) || self.try_begin_overlay_drag() {
             return true;
         }
         let (is_dragging, presented_at, prev_surface_size) = match self.win.as_ref() {
@@ -212,6 +265,20 @@ impl Host {
         };
         if !is_dragging {
             return false;
+        }
+        // Windows paints the window right after each size step, which draws every size twice
+        // while anything animates, and the window falls behind the pointer by that much. With an
+        // overlay, a redraw that comes just after a size step gives way when the pointer has
+        // moved since that step began: the step it leads to draws a newer frame. The redraw is
+        // asked for again a little later, after input has had its turn.
+        if self.resize_sync_overlay()
+            && let Some(w) = self.win.as_ref()
+            && crate::platform::win32::in_size_move(&w.window)
+            && w.native.resize_sync.stepped.is_some_and(|(at, pointer)| at.elapsed() < REDRAW_GIVES_WAY && overlay::pointer() != pointer)
+            && let Some(hwnd) = crate::platform::win32::hwnd(&w.window)
+        {
+            crate::platform::win32::redraw_soon(hwnd);
+            return true;
         }
         if let Some(presented_at) = presented_at
             && !self.resize_sync_needs_frame()
@@ -256,6 +323,22 @@ impl Host {
         handled
     }
 
+    /// The paint at the first `WM_SIZING` of a size loop (`dpi_drag`), for a window whose drag
+    /// frames go to an overlay: renders the window at the size it still has as the first drag
+    /// frame, which is where the overlay takes over. Returns `true` when it did.
+    fn try_begin_overlay_drag(&mut self) -> bool {
+        if !self.resize_sync_overlay() {
+            return false;
+        }
+        let Some(w) = self.win.as_mut() else { return false };
+        if !std::mem::take(&mut w.native.resize_sync.sizing) || w.native.resize_sync.state != State::Entering {
+            return false;
+        }
+        let size = (w.config.width, w.config.height);
+        let eligibility = self.resize_sync_eligibility();
+        self.drive_resize_sync_preprime(Event::PreprimeResize { size, eligibility })
+    }
+
     /// Called from `submit_and_present_window` once a post-drag normal D3D12 flip-model frame has
     /// been presented and waited on.
     #[doc(hidden)] pub fn finish_resize_sync_exit_frame(&mut self, completed: bool) {
@@ -273,6 +356,13 @@ impl Host {
             return;
         }
         self.drive_resize_sync(event);
+        // Off screen, or without its GPU device, the window has no use for the overlay it keeps
+        // between drags (`DragResizeSync::release_drag_resources`).
+        if let Some(w) = self.win.as_mut()
+            && w.native.resize_sync.state == State::Idle
+        {
+            w.native.resize_sync.gpu = None;
+        }
     }
 
     fn resize_sync_needs_frame(&self) -> bool {

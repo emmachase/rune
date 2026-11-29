@@ -282,12 +282,12 @@ fn resize_sync_flags_track_sc_size_depth_moves_and_quick_click_release() {
     assert!(!flags.on_enter_size_move());
     assert_eq!(
         flags.take(),
-        ResizeSyncSignal { entered: true, size_drag: false, exited: false, destroyed: false },
+        ResizeSyncSignal { entered: true, size_drag: false, exited: false, destroyed: false, ..ResizeSyncSignal::default() },
     );
     flags.on_exit_size_move();
     assert_eq!(
         flags.take(),
-        ResizeSyncSignal { entered: false, size_drag: false, exited: true, destroyed: false },
+        ResizeSyncSignal { entered: false, size_drag: false, exited: true, destroyed: false, ..ResizeSyncSignal::default() },
     );
 
     // Aborted SC_SIZE (DefWindowProc returned without entering modal loop) must not leak into a
@@ -305,7 +305,7 @@ fn resize_sync_flags_track_sc_size_depth_moves_and_quick_click_release() {
     assert!(flags.on_enter_size_move());
     assert_eq!(
         flags.take(),
-        ResizeSyncSignal { entered: true, size_drag: true, exited: false, destroyed: false },
+        ResizeSyncSignal { entered: true, size_drag: true, exited: false, destroyed: false, ..ResizeSyncSignal::default() },
     );
     flags.active = true;
     flags.on_exit_size_move();
@@ -313,7 +313,7 @@ fn resize_sync_flags_track_sc_size_depth_moves_and_quick_click_release() {
     flags.pop_size_command();
     assert_eq!(
         flags.take(),
-        ResizeSyncSignal { entered: false, size_drag: false, exited: true, destroyed: false },
+        ResizeSyncSignal { entered: false, size_drag: false, exited: true, destroyed: false, ..ResizeSyncSignal::default() },
     );
 
     // Brief border tap that enters and exits before Host drains the wake clears size_drag.
@@ -323,7 +323,7 @@ fn resize_sync_flags_track_sc_size_depth_moves_and_quick_click_release() {
     flags.pop_size_command();
     assert_eq!(
         flags.take(),
-        ResizeSyncSignal { entered: true, size_drag: false, exited: true, destroyed: false },
+        ResizeSyncSignal { entered: true, size_drag: false, exited: true, destroyed: false, ..ResizeSyncSignal::default() },
     );
     // Second drain is empty.
     assert_eq!(flags.take(), ResizeSyncSignal::default());
@@ -396,4 +396,44 @@ fn priming_redraw_action_detaches_without_render_only_when_idle_and_ready() {
         priming_redraw_action(false, 100, Some(u64::MAX), 2),
         PrimingRedrawAction::DetachWithoutRender,
     );
+}
+
+#[test]
+fn overlay_is_an_enabled_mode_of_its_own_under_the_same_kill_switch() {
+    assert!(ResizeSync::Overlay.is_enabled());
+    assert!(ResizeSync::Overlay.is_overlay());
+    assert!(!ResizeSync::On.is_overlay() && !ResizeSync::Auto.is_overlay() && !ResizeSync::Off.is_overlay());
+    for raw in ["overlay", "OVERLAY", " Overlay "] {
+        assert_eq!(ResizeSync::parse_env(raw), Some(ResizeSync::Overlay), "raw={raw:?}");
+    }
+    assert_eq!(ResizeSync::Off.resolve(Some("overlay")), ResizeSync::Overlay);
+    assert_eq!(ResizeSync::Overlay.resolve(None), ResizeSync::Overlay);
+    assert_eq!(ResizeSync::Overlay.resolve(Some("on")), ResizeSync::On);
+    for off in ["0", "false", "no", "off"] {
+        assert!(!ResizeSync::Overlay.resolve(Some(off)).is_enabled());
+    }
+}
+
+#[test]
+fn overlay_signals_fire_once_per_edge_and_start_over_with_each_drag() {
+    let mut flags = ResizeSyncFlags::default();
+    // Resting on a border gets the overlay ready once; leaving it lets go once.
+    assert!(flags.on_border_hover(true) && !flags.on_border_hover(true));
+    assert!(flags.on_border_armed(true) && !flags.on_border_armed(true));
+    let signal = flags.take();
+    assert!(signal.hover && !signal.left);
+    assert!(flags.on_border_armed(false) && !flags.on_border_armed(false));
+    let signal = flags.take();
+    assert!(signal.left && !signal.hover);
+
+    // Only the first `WM_SIZING` of each size loop takes over.
+    for _ in 0..2 {
+        flags.on_enter_size_move();
+        assert!(flags.on_sizing() && !flags.on_sizing());
+        assert!(flags.take().sizing && !flags.take().sizing);
+        flags.on_border_armed(true);
+        flags.on_exit_size_move();
+        assert!(!flags.armed && !flags.hovering);
+        flags.take();
+    }
 }

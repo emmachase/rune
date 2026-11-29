@@ -9,6 +9,7 @@
 
 use super::DragResizeSync;
 use super::gpu::DragSeam;
+use super::overlay::OverlaySeam;
 use super::present::Win32DragSeam;
 use crate::frame::clock::FrameClock;
 use crate::frame::encoded::FrameReports;
@@ -423,6 +424,7 @@ impl Host {
         self.open_trace_if_needed(now);
         self.ensure_observed_gpu_telemetry();
         let trace_frames = self.has_trace_frames();
+        let to_overlay = self.resize_sync_overlay();
         let (Some(l), Some((gpu, renderer))) = (self.win.as_mut(), self.gpu.as_mut()) else {
             return Err("window or GPU missing during drag".into());
         };
@@ -444,16 +446,12 @@ impl Host {
         l.backoff_step(BackoffEvent::Presented);
 
         let mut swap_chain = l.native.resize_sync.take_swap_chain();
+        let mut overlay = l.native.resize_sync.take_overlay();
         let mut dcomp_detached = l.native.resize_sync.dcomp_detached;
         let mut sync = std::mem::take(&mut l.native.resize_sync);
         let mut damage = std::mem::take(&mut l.damage);
-        let mut seam = Win32DragSeam {
-            hwnd,
-            handover: l.native.mode.handover(),
-            swap_chain: &mut swap_chain,
-            dcomp_detached: &mut dcomp_detached,
-        };
         let window = l.window.clone();
+        let handover = l.native.mode.handover();
         let result = {
             let mut consumers = DragFrameConsumers {
                 app: &mut *self.app,
@@ -480,18 +478,25 @@ impl Host {
                 base_format,
                 damage_snapshot: self.gpu_telemetry.as_deref_mut().map(|t| t.damage_mut()),
             };
-            run_drag_frame(
-                &mut sync,
-                gpu,
-                renderer,
-                &mut consumers,
-                &mut seam,
-                size,
-                phase,
-                || window.pre_present_notify(),
-            )
+            if to_overlay {
+                let mut seam = OverlaySeam { hwnd, overlay: &mut overlay };
+                run_drag_frame(&mut sync, gpu, renderer, &mut consumers, &mut seam, size, phase, || {
+                    window.pre_present_notify();
+                })
+            } else {
+                let mut seam = Win32DragSeam {
+                    hwnd,
+                    handover,
+                    swap_chain: &mut swap_chain,
+                    dcomp_detached: &mut dcomp_detached,
+                };
+                run_drag_frame(&mut sync, gpu, renderer, &mut consumers, &mut seam, size, phase, || {
+                    window.pre_present_notify();
+                })
+            }
         };
         sync.put_swap_chain(swap_chain);
+        sync.put_overlay(overlay);
         sync.dcomp_detached = dcomp_detached;
         l.native.resize_sync = sync;
         l.damage = damage;
